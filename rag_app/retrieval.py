@@ -41,12 +41,31 @@ class HybridRetriever:
             terms = _lexical_terms(q, query_entities)
             lexical_hits.extend(self.store.lexical_search(q, terms, lexical_k))
 
+        if expand_for_enumeration and _is_community_service_query(query):
+            # Force phrase-centric recall for count questions about community service.
+            targeted_terms = [
+                "community service",
+                "bns",
+                "bharatiya nyaya sanhita",
+                "offence",
+                "punishment",
+                "section",
+            ]
+            lexical_hits.extend(
+                self.store.lexical_search(
+                    "community service punishment offence section bns",
+                    targeted_terms,
+                    settings.top_k * 8,
+                )
+            )
+
         graph_hits = self.store.graph_search(query_entities, settings.graph_k)
         result_k = max(settings.top_k, settings.graph_k) * (3 if expand_for_enumeration else 1)
         merged = _merge_hits(semantic_hits, graph_hits, lexical_hits, result_k)
+        diagnostics = _collect_diagnostics(semantic_hits, graph_hits, lexical_hits)
 
         citations = [Citation(chunk_id=c.chunk_id, doc_name=c.doc_name, section=c.section) for c in merged]
-        return RetrievalBundle(chunks=merged, citations=citations)
+        return RetrievalBundle(chunks=merged, citations=citations, retrieval_diagnostics=diagnostics)
 
 
 def _merge_hits(
@@ -104,3 +123,51 @@ def _lexical_terms(query: str, entities: list[str]) -> list[str]:
         seen.add(t)
         out.append(t)
     return out[:24]
+
+
+def _is_community_service_query(query: str) -> bool:
+    q = query.lower()
+    return "community service" in q and ("bns" in q or "bharatiya nyaya sanhita" in q)
+
+
+def _collect_diagnostics(
+    semantic_hits: list[RetrievedChunk],
+    graph_hits: list[RetrievedChunk],
+    lexical_hits: list[RetrievedChunk],
+) -> dict[str, dict[str, float | list[str]]]:
+    by_chunk: dict[str, dict[str, float | list[str]]] = {}
+
+    def _touch(chunk_id: str) -> dict[str, float | list[str]]:
+        entry = by_chunk.setdefault(
+            chunk_id,
+            {
+                "sources": [],
+                "semantic_score": 0.0,
+                "graph_score": 0.0,
+                "lexical_score": 0.0,
+            },
+        )
+        return entry
+
+    for hit in semantic_hits:
+        entry = _touch(hit.chunk_id)
+        sources = entry["sources"]
+        if isinstance(sources, list) and "semantic" not in sources:
+            sources.append("semantic")
+        entry["semantic_score"] = max(float(entry["semantic_score"]), float(hit.score))
+
+    for hit in graph_hits:
+        entry = _touch(hit.chunk_id)
+        sources = entry["sources"]
+        if isinstance(sources, list) and "graph" not in sources:
+            sources.append("graph")
+        entry["graph_score"] = max(float(entry["graph_score"]), float(hit.score))
+
+    for hit in lexical_hits:
+        entry = _touch(hit.chunk_id)
+        sources = entry["sources"]
+        if isinstance(sources, list) and "lexical" not in sources:
+            sources.append("lexical")
+        entry["lexical_score"] = max(float(entry["lexical_score"]), float(hit.score))
+
+    return by_chunk

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from time import perf_counter
 
 import streamlit as st
 
@@ -100,11 +101,17 @@ if st.button("Run RAG", type="primary"):
         st.error("OPENAI_API_KEY is missing in environment.")
     else:
         agent = get_agent()
-        with st.spinner("Running agentic retrieval graph..."):
-            result = agent.invoke(question)
+        with st.spinner("Running retrieval pipeline..."):
+            start = perf_counter()
+            prepared = agent.prepare(question)
 
         st.markdown("### Answer")
-        st.write(result["answer"])
+        with st.spinner("Streaming answer..."):
+            streamed_answer = st.write_stream(agent.stream_answer(prepared))
+        result = agent.finalize_streamed_answer(str(streamed_answer or ""), prepared)
+        elapsed = perf_counter() - start
+
+        st.caption(f"Response time: {elapsed:.2f} seconds")
 
         st.markdown("### Query Entities")
         st.write(result["entities"])
@@ -114,5 +121,41 @@ if st.button("Run RAG", type="primary"):
 
         st.markdown("### Citations")
         st.code(json.dumps(result["citations"], indent=2), language="json")
+
+        st.markdown("### Chunks Used In Final Answer")
+        used_chunks = result.get("used_chunks", [])
+        if not used_chunks:
+            st.info("No cited chunks found in final answer.")
+        else:
+            for chunk in used_chunks:
+                sources = ",".join(chunk.get("retrieval_sources", [])) or "unknown"
+                title = (
+                    f"{chunk['chunk_id']} | {chunk['doc_name']} | {chunk['section']} | "
+                    f"score={chunk.get('score', 0):.3f} | source={sources}"
+                )
+                with st.expander(title, expanded=False):
+                    st.caption(
+                        "Source scores: "
+                        + json.dumps(chunk.get("source_scores", {}), ensure_ascii=False)
+                    )
+                    st.write(chunk["text"])
+
+        st.markdown("### All Retrieved Chunks")
+        retrieved_chunks = result.get("retrieved_chunks", [])
+        if not retrieved_chunks:
+            st.info("No chunks retrieved.")
+        else:
+            for idx, chunk in enumerate(retrieved_chunks, start=1):
+                sources = ",".join(chunk.get("retrieval_sources", [])) or "unknown"
+                title = (
+                    f"{idx}. {chunk['chunk_id']} | {chunk['doc_name']} | {chunk['section']} | "
+                    f"score={chunk.get('score', 0):.3f} | source={sources}"
+                )
+                with st.expander(title, expanded=False):
+                    st.caption(
+                        "Source scores: "
+                        + json.dumps(chunk.get("source_scores", {}), ensure_ascii=False)
+                    )
+                    st.write(chunk["text"])
 
 st.caption("Uses Docling parsing + pgvector semantic retrieval + knowledge graph expansion + LangGraph orchestration.")
