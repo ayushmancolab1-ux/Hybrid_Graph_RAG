@@ -45,3 +45,4 @@ class RetrievalBundle:
     chunks: list[RetrievedChunk]
     citations: list[Citation]
     retrieval_diagnostics: dict[str, Any]
+    retrieval_stats: dict[str, Any]

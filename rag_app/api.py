@@ -25,8 +25,17 @@ class AskRequest(BaseModel):
 
 class AskResponse(BaseModel):
     answer: str
+    scope: str = "narrow"
+    scope_reason: str = ""
     entities: list[str]
+    entity_confidence: float = 0.0
+    rewritten_queries: list[str] = []
+    subqueries: list[dict[str, str]] = []
+    sub_summaries: list[dict[str, str]] = []
+    retrieval_stats: dict[str, Any] = {}
     citations: list[dict[str, str]]
+    retrieved_chunks: list[dict[str, Any]] = []
+    used_chunks: list[dict[str, Any]] = []
 
 
 @app.get("/health")

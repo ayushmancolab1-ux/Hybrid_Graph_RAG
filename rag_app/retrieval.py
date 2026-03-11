@@ -20,6 +20,7 @@ class HybridRetriever:
         query_entities: list[str],
         query_variants: list[str] | None = None,
         expand_for_enumeration: bool = False,
+        entity_confidence: float = 0.0,
     ) -> RetrievalBundle:
         variants = [query] + (query_variants or [])
         seen_queries = []
@@ -61,11 +62,23 @@ class HybridRetriever:
 
         graph_hits = self.store.graph_search(query_entities, settings.graph_k)
         result_k = max(settings.top_k, settings.graph_k) * (3 if expand_for_enumeration else 1)
-        merged = _merge_hits(semantic_hits, graph_hits, lexical_hits, result_k)
+        merged = _merge_hits(
+            semantic_hits,
+            graph_hits,
+            lexical_hits,
+            result_k,
+            entity_confidence=entity_confidence,
+        )
         diagnostics = _collect_diagnostics(semantic_hits, graph_hits, lexical_hits)
+        stats = _collect_retrieval_stats(semantic_hits, graph_hits, lexical_hits, merged)
 
         citations = [Citation(chunk_id=c.chunk_id, doc_name=c.doc_name, section=c.section) for c in merged]
-        return RetrievalBundle(chunks=merged, citations=citations, retrieval_diagnostics=diagnostics)
+        return RetrievalBundle(
+            chunks=merged,
+            citations=citations,
+            retrieval_diagnostics=diagnostics,
+            retrieval_stats=stats,
+        )
 
 
 def _merge_hits(
@@ -73,9 +86,12 @@ def _merge_hits(
     graph_hits: list[RetrievedChunk],
     lexical_hits: list[RetrievedChunk],
     result_k: int,
+    entity_confidence: float,
 ) -> list[RetrievedChunk]:
     by_chunk: dict[str, RetrievedChunk] = {}
     score_map = defaultdict(float)
+    semantic_ids = {h.chunk_id for h in semantic_hits}
+    lexical_ids = {h.chunk_id for h in lexical_hits}
 
     for idx, hit in enumerate(semantic_hits):
         by_chunk[hit.chunk_id] = hit
@@ -83,7 +99,11 @@ def _merge_hits(
 
     for idx, hit in enumerate(graph_hits):
         by_chunk.setdefault(hit.chunk_id, hit)
-        score_map[hit.chunk_id] += 0.25 + hit.score * 0.1 + (len(graph_hits) - idx) * 0.03
+        overlap_bonus = 1.0 if (hit.chunk_id in semantic_ids or hit.chunk_id in lexical_ids) else 0.0
+        confidence_bonus = 0.4 if entity_confidence >= 0.65 else 0.0
+        graph_weight = 0.06 + overlap_bonus * 0.12 + confidence_bonus
+        graph_bias = 0.18 + overlap_bonus * 0.1 + confidence_bonus * 0.5
+        score_map[hit.chunk_id] += graph_bias + hit.score * graph_weight + (len(graph_hits) - idx) * 0.03
 
     for idx, hit in enumerate(lexical_hits):
         by_chunk.setdefault(hit.chunk_id, hit)
@@ -171,3 +191,26 @@ def _collect_diagnostics(
         entry["lexical_score"] = max(float(entry["lexical_score"]), float(hit.score))
 
     return by_chunk
+
+
+def _collect_retrieval_stats(
+    semantic_hits: list[RetrievedChunk],
+    graph_hits: list[RetrievedChunk],
+    lexical_hits: list[RetrievedChunk],
+    merged_hits: list[RetrievedChunk],
+) -> dict[str, int]:
+    semantic_ids = {h.chunk_id for h in semantic_hits}
+    graph_ids = {h.chunk_id for h in graph_hits}
+    lexical_ids = {h.chunk_id for h in lexical_hits}
+
+    return {
+        "semantic_hit_count": len(semantic_hits),
+        "graph_hit_count": len(graph_hits),
+        "lexical_hit_count": len(lexical_hits),
+        "semantic_unique_chunks": len(semantic_ids),
+        "graph_unique_chunks": len(graph_ids),
+        "lexical_unique_chunks": len(lexical_ids),
+        "graph_semantic_overlap": len(graph_ids & semantic_ids),
+        "graph_lexical_overlap": len(graph_ids & lexical_ids),
+        "final_chunk_count": len(merged_hits),
+    }

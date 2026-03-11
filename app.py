@@ -112,6 +112,10 @@ if st.button("Run RAG", type="primary"):
         elapsed = perf_counter() - start
 
         st.caption(f"Response time: {elapsed:.2f} seconds")
+        st.caption(
+            f"Scope: {result.get('scope', 'narrow')} | "
+            f"Entity confidence: {result.get('entity_confidence', 0.0):.2f}"
+        )
 
         st.markdown("### Query Entities")
         st.write(result["entities"])
@@ -121,6 +125,15 @@ if st.button("Run RAG", type="primary"):
 
         st.markdown("### Citations")
         st.code(json.dumps(result["citations"], indent=2), language="json")
+
+        st.markdown("### Retrieval Stats")
+        st.json(result.get("retrieval_stats", {}))
+
+        if result.get("scope") == "broad":
+            st.markdown("### Broad Retrieval Plan")
+            st.json(result.get("subqueries", []))
+            with st.expander("Sub-query Summaries", expanded=False):
+                st.json(result.get("sub_summaries", []))
 
         st.markdown("### Chunks Used In Final Answer")
         used_chunks = result.get("used_chunks", [])

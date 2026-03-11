@@ -18,6 +18,8 @@ Rules:
 - Keep entities concise and canonical.
 - relation should be short verb phrase in snake_case.
 - Only include facts explicitly present in the text.
+- Prioritize legal actors and legal units: police officer, accused, victim, court, State, section/chapter references, statute names.
+- Preserve section references exactly when available (e.g., "Section 176(3)").
 - If nothing useful is present, return empty arrays.
 """.strip()
 
@@ -60,6 +62,29 @@ Requirements:
 - Use legal/statutory wording where possible.
 - Include one concise keyword-style rewrite.
 - Do not answer the question.
+""".strip()
+
+SCOPE_CLASSIFICATION_PROMPT = """
+Classify the legal question scope for retrieval.
+Return strict JSON only:
+{"scope":"narrow|medium|broad","reason":"..."}
+
+Definitions:
+- narrow: specific section/fact/provision answerable from a few chunks.
+- medium: topic-level question requiring multiple related provisions.
+- broad: whole-act/chapter-wise/all-provisions/overview request that cannot be covered by a small chunk set.
+""".strip()
+
+SUBQUERY_PLAN_PROMPT = """
+Create a retrieval plan for a broad legal question.
+Return strict JSON only:
+{"subqueries":[{"topic":"...","query":"..."}]}
+
+Rules:
+- Generate 5 to 8 focused subqueries.
+- Prefer legal hierarchy: Act-level overview, chapter-level themes, then section-level focal areas.
+- Keep each query concise and retrieval-friendly.
+- Include major legal topic groups when relevant (definitions, punishments, general exceptions, offences by category).
 """.strip()
 
 QUERY_STOPWORDS = {
@@ -125,10 +150,20 @@ LEGAL_KEYWORDS = {
     "7 years",
 }
 
+ENTITY_ALIASES = {
+    "bns": "Bharatiya Nyaya Sanhita",
+    "bharatiya nyaya sanhita, 2023": "Bharatiya Nyaya Sanhita",
+    "bharatiya nyaya sanhita 2023": "Bharatiya Nyaya Sanhita",
+    "bnss": "Bharatiya Nagarik Suraksha Sanhita",
+    "ipc": "Indian Penal Code",
+    "crpc": "Code of Criminal Procedure",
+}
+
 
 def extract_relations(text: str, chunk_id: str) -> tuple[list[str], list[EntityRelation]]:
     payload = _call_json(TRIPLE_PROMPT, text)
     entities = _clean_entities(payload.get("entities", []))
+    entities = [_normalize_entity_label(e) for e in entities]
 
     relations: list[EntityRelation] = []
     for rel in payload.get("relations", []):
@@ -137,7 +172,14 @@ def extract_relations(text: str, chunk_id: str) -> tuple[list[str], list[EntityR
         obj = str(rel.get("object", "")).strip()
         if not (subject and relation and obj):
             continue
-        relations.append(EntityRelation(subject=subject, relation=relation, object=obj, chunk_id=chunk_id))
+        relations.append(
+            EntityRelation(
+                subject=_normalize_entity_label(subject),
+                relation=relation,
+                object=_normalize_entity_label(obj),
+                chunk_id=chunk_id,
+            )
+        )
 
     # Fallback heuristics when model returns nothing.
     if not entities and not relations:
@@ -166,7 +208,7 @@ def extract_query_entities(question: str) -> list[str]:
             continue
         seen.add(key)
         merged.append(item)
-    return merged[:12]
+    return [_normalize_entity_label(x) for x in merged[:12]]
 
 
 def rewrite_query_variants(question: str) -> list[str]:
@@ -192,6 +234,44 @@ def rewrite_query_variants(question: str) -> list[str]:
         rewrites = [base, keyword] if keyword and keyword.lower() != base.lower() else [base]
 
     return rewrites[:3]
+
+
+def classify_query_scope(question: str) -> tuple[str, str]:
+    payload = _call_json(SCOPE_CLASSIFICATION_PROMPT, question)
+    scope = str(payload.get("scope", "")).strip().lower()
+    reason = str(payload.get("reason", "")).strip()
+    if scope in {"narrow", "medium", "broad"}:
+        return scope, reason
+    return _heuristic_scope(question), "heuristic_fallback"
+
+
+def plan_broad_subqueries(question: str) -> list[dict[str, str]]:
+    payload = _call_json(SUBQUERY_PLAN_PROMPT, question)
+    planned = payload.get("subqueries", []) if isinstance(payload, dict) else []
+    subqueries: list[dict[str, str]] = []
+    for item in planned:
+        topic = str(item.get("topic", "")).strip()
+        query = str(item.get("query", "")).strip()
+        if not query:
+            continue
+        subqueries.append({"topic": topic or "General", "query": _normalize_query_text(query)})
+    if subqueries:
+        return subqueries[:8]
+    return _default_broad_subqueries(question)
+
+
+def compute_entity_confidence(entities: list[str]) -> float:
+    if not entities:
+        return 0.0
+    strong = 0
+    for entity in entities:
+        e = entity.lower()
+        if "section " in e or "chapter" in e or e in ENTITY_ALIASES:
+            strong += 1
+            continue
+        if any(k in e for k in ("offence", "punishment", "bail", "arrest", "forensic", "court")):
+            strong += 1
+    return min(1.0, strong / max(1, len(entities)))
 
 
 def _call_json(system_prompt: str, text: str) -> dict[str, Any]:
@@ -305,3 +385,46 @@ def _normalize_query_text(text: str) -> str:
 def _keyword_style_query(text: str) -> str:
     entities = _naive_entities(text)
     return " ".join(entities[:6]).strip()
+
+
+def _normalize_entity_label(entity: str) -> str:
+    e = re.sub(r"\s+", " ", entity).strip()
+    key = e.lower().rstrip(".,;:")
+    if key in ENTITY_ALIASES:
+        return ENTITY_ALIASES[key]
+    return e
+
+
+def _heuristic_scope(question: str) -> str:
+    q = question.lower()
+    if any(
+        phrase in q
+        for phrase in (
+            "all provisions",
+            "overview",
+            "whole",
+            "entire",
+            "summarize",
+            "chapter-wise",
+            "all sections",
+            "define all",
+        )
+    ):
+        return "broad"
+    if any(phrase in q for phrase in ("offences under", "provisions under", "categories", "in which cases")):
+        return "medium"
+    return "narrow"
+
+
+def _default_broad_subqueries(question: str) -> list[dict[str, str]]:
+    act = "Bharatiya Nyaya Sanhita"
+    return [
+        {"topic": "Act Overview", "query": f"{act} overall structure chapters and scope"},
+        {"topic": "Definitions", "query": f"{act} definitions and interpretation clauses"},
+        {"topic": "Punishments", "query": f"{act} punishments and sentencing provisions"},
+        {"topic": "General Exceptions", "query": f"{act} general exceptions and legal defences"},
+        {"topic": "Offences Against Body", "query": f"{act} offences against human body"},
+        {"topic": "Offences Against Women/Children", "query": f"{act} offences against women and children"},
+        {"topic": "Offences Against Property", "query": f"{act} offences against property"},
+        {"topic": "Offences Against State/Public Order", "query": f"{act} offences against state and public tranquillity"},
+    ]
